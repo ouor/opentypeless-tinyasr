@@ -110,3 +110,20 @@ keyring = { path = "vendor/keyring" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 glib = "=0.18.5"
+
+# --- fork: TinyASR (Windows only) ---
+[target.'cfg(windows)'.dependencies]
+tinyasr-rust = { path = "../../qnn/tinyasr-qnn/tinyasr.rust" }
+
+# The app is built for size; the recognizer has to be fast.
+[profile.release.package.tinyasr-rust]
+opt-level = 3
+
+[profile.release.package.tinyasr]
+opt-level = 3
+
+[profile.dev.package.tinyasr-rust]
+opt-level = 3
+
+[profile.dev.package.tinyasr]
+opt-level = 3

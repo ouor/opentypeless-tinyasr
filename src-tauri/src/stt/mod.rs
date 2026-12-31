@@ -76,7 +76,9 @@ pub fn create_provider(
     custom_whisper_config: Option<WhisperCompatConfig>,
     client: Option<reqwest::Client>,
 ) -> Result<Box<dyn SttProvider>, AppError> {
+    crate::fork::ensure_stt_allowed(provider_name)?;
     match provider_name {
+        crate::fork::TINYASR => Ok(Box::<crate::fork::provider::TinyAsrProvider>::default()),
         "cloud" => {
             let api_base_url = crate::api_base_url();
             Ok(match client {

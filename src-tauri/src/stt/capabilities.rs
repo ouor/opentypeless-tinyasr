@@ -197,6 +197,15 @@ fn static_provider_capability(provider_id: &str) -> SttRecordingCapability {
             RecordingLimitSource::UnknownUpstream,
             "recordingLimits.reasons.unknownUpstream",
         ),
+        crate::fork::TINYASR => capability(
+            provider_id,
+            SttTransport::LocalBuffered,
+            600,
+            3_600,
+            None,
+            RecordingLimitSource::ProductSafety,
+            "recordingLimits.reasons.productSafety",
+        ),
         "deepgram" | "assemblyai" | "volcengine-doubao" | "aliyun-qwen3-asr" => capability(
             provider_id,
             SttTransport::Streaming,

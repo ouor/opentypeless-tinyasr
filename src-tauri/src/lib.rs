@@ -10,6 +10,7 @@ pub mod edit_learning;
 pub mod error;
 pub mod escape_cancel;
 mod experience;
+pub mod fork;
 mod history_sync_commands;
 pub mod history_sync_consent;
 pub mod history_sync_proposal;
@@ -2032,6 +2033,7 @@ pub fn run() {
 
             experience::ExperienceService::start(&app_handle);
             let shared_client = build_shared_http_client();
+            fork::start(&app_handle, &initial_config.stt_language);
 
             let app_registry = app_detector::registry::AppRegistry::builtin()
                 .map_err(|error| anyhow::anyhow!("Failed to init app registry: {error}"))?;
@@ -2381,6 +2383,7 @@ pub fn run() {
             commands::credentials::set_credential,
             commands::credentials::clear_credential,
             commands::credentials::migrate_legacy_credentials,
+            fork::get_stt_engine_status,
             commands::stt::get_stt_provider_diagnostics,
             commands::stt::get_stt_recording_capability,
             commands::stt::cache_managed_stt_capability,

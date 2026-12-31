@@ -106,6 +106,7 @@ pub fn models_endpoint(provider: &str, base_url: &str) -> Result<String, String>
 }
 
 fn is_direct_openai(provider: &str, base_url: &str) -> bool {
+    let provider = crate::fork::openai_alias(provider);
     provider.trim().eq_ignore_ascii_case("openai")
         && url::Url::parse(base_url.trim())
             .ok()

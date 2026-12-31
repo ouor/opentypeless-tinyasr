@@ -1793,9 +1793,14 @@ impl ConfigManager {
             None => None,
         };
         let privacy_verified = loaded.is_some();
-        let mut config = loaded.unwrap_or_else(AppConfig::new_install_default);
+        let mut config = loaded.unwrap_or_else(crate::fork::policy::new_install_default);
 
         self.migrate_legacy_config_secrets_on_load(&mut config);
+        if crate::fork::policy::apply(&mut config) {
+            if let Err(error) = self.persist_config(&config) {
+                tracing::warn!("Could not save the narrowed settings: {error}");
+            }
+        }
 
         *cache = Some(config.clone());
         self.history_privacy_verified
@@ -1813,6 +1818,7 @@ impl ConfigManager {
                 "Migrated legacy config credentials before saving settings"
             );
         }
+        crate::fork::policy::apply(&mut config);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         self.next_input_commit_revision()?;
         self.persist_config(&config)?;
@@ -1839,8 +1845,9 @@ impl ConfigManager {
             // Do not discard the only legacy key copy if the vault is unavailable.
             migrate_legacy_config_secrets(current, &SystemCredentialVault)?;
         }
-        let config = prepare(config_with_native_managed_state(incoming, current.as_ref()))
+        let mut config = prepare(config_with_native_managed_state(incoming, current.as_ref()))
             .map_err(anyhow::Error::msg)?;
+        crate::fork::policy::apply(&mut config);
         validate_custom_scene_transition(current.as_ref(), &config)?;
         self.persist_config(&config)?;
         *cache = Some(config.clone());

@@ -378,6 +378,7 @@ fn history_provider_kind(config: &storage::AppConfig) -> storage::HistoryProvide
     }
     if provider == "ollama"
         || provider == "apple-speech"
+        || provider == crate::fork::TINYASR
         || (provider == "custom-whisper"
             && (config.stt_custom_base_url.contains("localhost")
                 || config.stt_custom_base_url.contains("127.0.0.1")))
@@ -1006,6 +1007,7 @@ fn supports_archived_audio_recognition(provider: &str) -> bool {
     provider == "cloud"
         || provider == stt::config::APPLE_SPEECH_PROVIDER
         || provider == stt::config::CUSTOM_WHISPER_PROVIDER
+        || provider == crate::fork::TINYASR
         || stt::config::get_whisper_config(provider).is_some()
 }
 
