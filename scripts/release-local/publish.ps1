@@ -1,7 +1,7 @@
 # Collects the Windows bundle, writes latest.json and SHA256SUMS,
 # then creates the GitHub release on the fork with gh.
 param(
-  [string]$Repo = 'ouor/opentypeless',
+  [string]$Repo = 'ouor/opentypeless-tinyasr',
   [switch]$Draft
 )
 $ErrorActionPreference = 'Stop'
