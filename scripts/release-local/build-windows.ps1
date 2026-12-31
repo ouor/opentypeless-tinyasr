@@ -6,6 +6,10 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-Path $KeyPath)) { throw "Updater key not found: $KeyPath" }
 $env:TAURI_SIGNING_PRIVATE_KEY = $KeyPath
 if (-not $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD) { $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '' }
+# Fails when a GPU generation is missing instead of shipping a CPU-only recognizer.
+$env:TINYASR_RELEASE = '1'
+$env:TINYASR_ARCHS = '86,89,120'
+& (Join-Path $PSScriptRoot 'fetch-tinyasr.ps1')
 Push-Location (git rev-parse --show-toplevel)
 try {
   npx tauri build --target x86_64-pc-windows-msvc --bundles nsis --ci -- --locked

@@ -9,12 +9,8 @@ if (!version || !repo || !outPath || dirs.length === 0) {
   process.exit(2)
 }
 
-// Order matters: the first match becomes the plain `{os}-{arch}` fallback entry.
 const kinds = [
   { re: /_x64-setup\.exe$/, os: 'windows-x86_64', installer: 'nsis' },
-  { re: /_amd64\.AppImage$/, os: 'linux-x86_64', installer: 'appimage' },
-  { re: /_amd64\.deb$/, os: 'linux-x86_64', installer: 'deb' },
-  { re: /\.x86_64\.rpm$/, os: 'linux-x86_64', installer: 'rpm' },
 ]
 
 const platforms = {}
@@ -32,13 +28,13 @@ for (const dir of dirs) {
       url: `https://github.com/${repo}/releases/download/v${version}/${encodeURIComponent(basename(artifact))}`,
     }
     platforms[`${kind.os}-${kind.installer}`] = entry
-    if (!platforms[kind.os] || kind.installer === 'nsis' || kind.installer === 'appimage') {
+    if (!platforms[kind.os]) {
       platforms[kind.os] = entry
     }
   }
 }
 
-if (!platforms['windows-x86_64'] || !platforms['linux-x86_64']) {
+if (!platforms['windows-x86_64']) {
   throw new Error(`Missing platforms; found: ${Object.keys(platforms).join(', ') || 'none'}`)
 }
 

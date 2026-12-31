@@ -1,4 +1,4 @@
-# Collects the Windows and Linux bundles, writes latest.json and SHA256SUMS,
+# Collects the Windows bundle, writes latest.json and SHA256SUMS,
 # then creates the GitHub release on the fork with gh.
 param(
   [string]$Repo = 'ouor/opentypeless',
@@ -10,12 +10,10 @@ $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json
 $tag = "v$version"
 $assets = Join-Path $root 'release-out/assets'
 $winBundle = Join-Path $root 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis'
-$linux = Join-Path $root 'release-out/linux'
 
 Remove-Item -Recurse -Force $assets -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $assets | Out-Null
 Copy-Item (Join-Path $winBundle "OpenTypeless_${version}_x64-setup.exe*") $assets
-Get-ChildItem $linux -File | Where-Object { $_.Name.Contains($version) } | Copy-Item -Destination $assets
 
 node (Join-Path $root 'scripts/release-local/make-latest-json.mjs') $version $Repo (Join-Path $assets 'latest.json') $assets
 if ($LASTEXITCODE) { throw 'latest.json generation failed' }
@@ -29,7 +27,7 @@ Get-ChildItem $assets -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Obje
 $commit = (git -C $root rev-parse HEAD)
 $files = Get-ChildItem $assets -File | ForEach-Object FullName
 $ghArgs = @('release', 'create', $tag, '--repo', $Repo, '--target', $commit,
-  '--title', "OpenTypeless $tag", '--notes', "Windows x64 and Linux x86_64 builds of $tag.")
+  '--title', "OpenTypeless $tag", '--notes', "Windows x64 build of $tag.")
 if ($Draft) { $ghArgs += '--draft' }
 gh @ghArgs @files
 if ($LASTEXITCODE) { throw 'gh release create failed' }
