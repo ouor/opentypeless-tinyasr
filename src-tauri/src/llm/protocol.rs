@@ -167,112 +167,30 @@ fn normalize_anthropic_model(model: &str) -> String {
         .strip_prefix("anthropic/")
         .unwrap_or(model.trim());
     match model {
-        // The old Claude preset and its aliases were retired by Anthropic and now
-        // return 404. Saved configurations keep working on the current Sonnet/Opus.
-        "claude-sonnet-4" | "claude-sonnet-4-0" | "claude-sonnet-4-20250514" => {
-            ANTHROPIC_DEFAULT_MODEL.to_string()
-        }
-        "claude-opus-4" | "claude-opus-4-0" | "claude-opus-4-20250514" => {
-            "claude-opus-5-5".to_string()
-        }
+        "claude-sonnet-4" => "claude-sonnet-4-0".to_string(),
+        "claude-opus-4" => "claude-opus-4-0".to_string(),
         _ => model.to_string(),
     }
 }
 
-/// Current Claude preset; keep in sync with `PROVIDER_PRESETS.claude` in src/lib/constants.ts.
-pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
-
-/// Extra output tokens for models that may think before answering, so a short
-/// answer is not cut off by thinking tokens that count against `max_tokens`.
-pub const ANTHROPIC_THINKING_HEADROOM_TOKENS: u32 = 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AnthropicThinking {
-    /// Older models and Opus 4.7/4.8: no thinking unless asked for.
-    OffByDefault,
-    /// Thinking is on by default but `{type: "disabled"}` turns it off.
-    Disable,
-    /// Sonnet 5.5 rejects `disabled`; `between_tools` turns thinking off.
-    BetweenTools,
-    /// Thinking cannot be turned off (Opus 5.5, Fable, Mythos): lower the effort.
-    AlwaysOn,
-    /// A model this build does not know yet: send no thinking controls,
-    /// but leave room in case it thinks by default.
-    Unknown,
-}
-
-/// True when `model` is `id` or a dated snapshot of it (`id-YYYYMMDD`).
-fn is_anthropic_model(model: &str, id: &str) -> bool {
-    match model.strip_prefix(id) {
-        Some("") => true,
-        Some(rest) => rest
-            .strip_prefix('-')
-            .is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit())),
-        None => false,
-    }
-}
-
-fn anthropic_thinking(model: &str) -> AnthropicThinking {
-    let model = model.trim().to_ascii_lowercase();
-    if anthropic_model_accepts_temperature(&model)
-        || ["claude-opus-4-7", "claude-opus-4-8"]
-            .iter()
-            .any(|id| is_anthropic_model(&model, id))
-    {
-        AnthropicThinking::OffByDefault
-    } else if is_anthropic_model(&model, "claude-sonnet-5-5") {
-        AnthropicThinking::BetweenTools
-    } else if ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"]
-        .iter()
-        .any(|id| is_anthropic_model(&model, id))
-    {
-        AnthropicThinking::Disable
-    } else if is_anthropic_model(&model, "claude-opus-5-5")
-        || model.starts_with("claude-fable-")
-        || model.starts_with("claude-mythos-")
-    {
-        AnthropicThinking::AlwaysOn
-    } else {
-        AnthropicThinking::Unknown
-    }
-}
-
-/// Claude models that still accept `temperature` on the Messages API.
-/// Opus 4.7+, Sonnet 5+, Haiku 5.5+ and Fable reject it (or any non-default value)
-/// with a 400, so unknown and future models fall back to the API default instead.
-fn anthropic_model_accepts_temperature(model: &str) -> bool {
-    let model = model.trim().to_ascii_lowercase();
-    if ["claude-2", "claude-3", "claude-instant"]
-        .iter()
-        .any(|prefix| model.starts_with(prefix))
-    {
-        return true;
-    }
-    let Some(rest) = ["claude-opus-4", "claude-sonnet-4", "claude-haiku-4"]
-        .iter()
-        .find_map(|family| model.strip_prefix(family))
-    else {
-        return false;
-    };
-    if rest.is_empty() {
-        return true;
-    }
-    let Some(segment) = rest
-        .strip_prefix('-')
-        .and_then(|suffix| suffix.split('-').next())
-    else {
-        return false;
-    };
-    if !segment.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    match segment.len() {
-        // Dated 4.0 snapshot, e.g. claude-sonnet-4-20250514.
-        8 => true,
-        // Minor version: 4-0, 4-1, 4-5 and 4-6 accept sampling controls.
-        1 => segment.parse::<u8>().is_ok_and(|minor| minor <= 6),
-        _ => false,
-    }
+// Anthropic's older Messages API still supports sampling controls for these
+// legacy model families. Newer and unknown model IDs use the provider default.
+fn anthropic_accepts_temperature(model: &str) -> bool {
+    [
+        "claude-3",
+        "claude-opus-4-0",
+        "claude-opus-4-20250514",
+        "claude-opus-4-1",
+        "claude-opus-4-5",
+        "claude-opus-4-6",
+        "claude-sonnet-4-0",
+        "claude-sonnet-4-20250514",
+        "claude-sonnet-4-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5",
+    ]
+    .iter()
+    .any(|family| is_model_family(model, family))
 }
 
 pub fn build_chat_body(
@@ -301,44 +219,15 @@ pub fn build_chat_body(
             }
 
             let model = normalize_anthropic_model(model);
-            let accepts_temperature = anthropic_model_accepts_temperature(&model);
-            let thinking = anthropic_thinking(&model);
-            // Dictation polish and short answers favour latency, so thinking is
-            // turned off where the model allows it. A 1-token request is a
-            // connection probe and needs no room for thinking.
-            let max_tokens = if max_tokens > 1
-                && matches!(
-                    thinking,
-                    AnthropicThinking::AlwaysOn | AnthropicThinking::Unknown
-                ) {
-                max_tokens.saturating_add(ANTHROPIC_THINKING_HEADROOM_TOKENS)
-            } else {
-                max_tokens
-            };
+            let accepts_temperature = anthropic_accepts_temperature(&model);
             let mut body = json!({
                 "model": model,
                 "messages": anthropic_messages,
                 "max_tokens": max_tokens,
                 "stream": stream
             });
-            let object = body.as_object_mut().unwrap();
             if accepts_temperature {
-                object.insert(
-                    "temperature".to_string(),
-                    json!(temperature.clamp(0.0, 1.0)),
-                );
-            }
-            match thinking {
-                AnthropicThinking::Disable => {
-                    object.insert("thinking".to_string(), json!({"type": "disabled"}));
-                }
-                AnthropicThinking::BetweenTools => {
-                    object.insert("thinking".to_string(), json!({"type": "between_tools"}));
-                }
-                AnthropicThinking::AlwaysOn => {
-                    object.insert("output_config".to_string(), json!({"effort": "low"}));
-                }
-                AnthropicThinking::OffByDefault | AnthropicThinking::Unknown => {}
+                body["temperature"] = json!(temperature.clamp(0.0, 1.0));
             }
             if !system_parts.is_empty() {
                 body.as_object_mut().unwrap().insert(
@@ -682,101 +571,41 @@ mod tests {
     }
 
     #[test]
-    fn native_anthropic_body_moves_system_prompt_and_upgrades_retired_default_model() {
-        for retired in [
+    fn native_anthropic_body_moves_system_prompt_and_normalizes_old_default_model() {
+        let body = build_chat_body(
+            "claude",
+            "https://api.anthropic.com/v1/messages",
             "anthropic/claude-sonnet-4",
-            "claude-sonnet-4-0",
-            "claude-sonnet-4-20250514",
-        ] {
-            let body = build_chat_body(
-                "claude",
-                "https://api.anthropic.com/v1/messages",
-                retired,
-                messages(),
-                256,
-                0.3,
-                true,
-            );
+            messages(),
+            256,
+            0.3,
+            true,
+        );
 
-            assert_eq!(body["model"], ANTHROPIC_DEFAULT_MODEL, "model={retired}");
-            assert_eq!(body["system"], "Be concise.");
-            assert_eq!(body["messages"].as_array().unwrap().len(), 1);
-            assert_eq!(body["max_tokens"], 256);
-            assert!(body.get("temperature").is_none());
-            assert!(body.get("max_completion_tokens").is_none());
-        }
-        for retired in ["claude-opus-4", "claude-opus-4-0"] {
-            let body = build_chat_body(
-                "claude",
-                "https://api.anthropic.com/v1",
-                retired,
-                messages(),
-                256,
-                0.3,
-                false,
-            );
-            assert_eq!(body["model"], "claude-opus-5-5", "model={retired}");
-        }
+        assert_eq!(body["model"], "claude-sonnet-4-0");
+        assert_eq!(body["system"], "Be concise.");
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(body["max_tokens"], 256);
+        assert_eq!(body["temperature"], 0.3);
+        assert!(body.get("max_completion_tokens").is_none());
     }
 
-    /// Request shape per Claude model, checked against the live API with
-    /// `live_anthropic_full_app_flows`. Fields: temperature sent, thinking,
-    /// output_config, max_tokens for a 256-token request.
-    /// Model, temperature sent, thinking, output_config, expected max_tokens.
-    type AnthropicShapeCase<'a> = (&'a str, bool, Option<&'a Value>, Option<&'a Value>, u32);
-
     #[test]
-    fn native_anthropic_request_shape_matches_each_model() {
-        let headroom = 256 + ANTHROPIC_THINKING_HEADROOM_TOKENS;
-        let disabled = json!({"type": "disabled"});
-        let between_tools = json!({"type": "between_tools"});
-        let low_effort = json!({"effort": "low"});
-        let cases: Vec<AnthropicShapeCase> = vec![
-            ("claude-haiku-4-5", true, None, None, 256),
-            ("claude-haiku-4-5-20251001", true, None, None, 256),
-            ("claude-opus-4-5-20251101", true, None, None, 256),
-            ("claude-opus-4-6", true, None, None, 256),
-            ("claude-sonnet-4-6", true, None, None, 256),
-            ("claude-opus-4-1", true, None, None, 256),
-            ("claude-3-7-sonnet-latest", true, None, None, 256),
-            ("claude-opus-4-7", false, None, None, 256),
-            ("claude-opus-4-8", false, None, None, 256),
-            ("claude-sonnet-5", false, Some(&disabled), None, 256),
-            ("claude-opus-5", false, Some(&disabled), None, 256),
-            ("claude-haiku-5-5", false, Some(&disabled), None, 256),
-            ("claude-sonnet-5-5", false, Some(&between_tools), None, 256),
-            (
-                " Claude-Sonnet-5-5 ",
-                false,
-                Some(&between_tools),
-                None,
-                256,
-            ),
-            (
-                "anthropic/claude-sonnet-5-5",
-                false,
-                Some(&between_tools),
-                None,
-                256,
-            ),
-            ("claude-opus-5-5", false, None, Some(&low_effort), headroom),
-            ("claude-fable-5", false, None, Some(&low_effort), headroom),
-            ("claude-fable-5-1", false, None, Some(&low_effort), headroom),
-            ("claude-fable-5-2", false, None, Some(&low_effort), headroom),
-            (
-                "claude-mythos-5-2",
-                false,
-                None,
-                Some(&low_effort),
-                headroom,
-            ),
-            // Unknown or future models: no controls the model might reject.
-            ("claude-opus-6", false, None, None, headroom),
-            ("claude-sonnet-4x", false, None, None, headroom),
-            ("claude-opus-5-55", false, None, None, headroom),
-            ("some-future-model", false, None, None, headroom),
-        ];
-        for (model, temperature, thinking, output_config, max_tokens) in cases {
+    fn native_anthropic_current_models_omit_deprecated_sampling_controls() {
+        for model in [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            " claude-haiku-5-5 ",
+            "anthropic/claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-preview",
+            "claude-opus-6",
+            "claude-sonnet-4-60",
+            "unknown-future-model",
+        ] {
             for stream in [false, true] {
                 let body = build_chat_body(
                     "claude",
@@ -784,66 +613,59 @@ mod tests {
                     model,
                     messages(),
                     256,
-                    1.7,
+                    0.3,
                     stream,
                 );
-                assert_eq!(
-                    body.get("temperature").is_some(),
-                    temperature,
-                    "temperature model={model}"
-                );
-                if temperature {
-                    assert_eq!(body["temperature"], 1.0, "model={model}");
-                }
-                assert_eq!(body.get("thinking"), thinking, "thinking model={model}");
-                assert_eq!(
-                    body.get("output_config"),
-                    output_config,
-                    "output_config model={model}"
-                );
-                assert_eq!(body["max_tokens"], max_tokens, "max_tokens model={model}");
+                assert!(body.get("temperature").is_none(), "model={model}");
+                assert!(body.get("top_p").is_none());
+                assert!(body.get("top_k").is_none());
                 assert_eq!(body["stream"], stream);
-                for field in ["top_p", "top_k", "budget_tokens", "max_completion_tokens"] {
-                    assert!(body.get(field).is_none(), "model={model} field={field}");
-                }
+                assert_eq!(body["max_tokens"], 256);
+                assert_eq!(body["system"], "Be concise.");
             }
         }
     }
 
     #[test]
-    fn native_anthropic_probe_gets_no_thinking_headroom() {
-        for model in ["claude-opus-5-5", "claude-fable-5-2", "claude-opus-6"] {
-            let body = build_chat_body(
-                "claude",
-                "https://api.anthropic.com/v1",
-                model,
-                messages(),
-                1,
-                0.3,
-                false,
-            );
-            assert_eq!(body["max_tokens"], 1, "model={model}");
-        }
-    }
-
-    #[test]
-    fn anthropic_thinking_controls_stay_off_openai_compatible_routes() {
-        for (provider, url) in [
-            ("openrouter", "https://openrouter.ai/api/v1"),
-            ("claude", "https://proxy.example/v1"),
-        ] {
-            let body = build_chat_body(
-                provider,
-                url,
-                "anthropic/claude-sonnet-5-5",
-                messages(),
-                256,
-                0.3,
-                false,
-            );
-            assert!(body.get("thinking").is_none());
-            assert!(body.get("output_config").is_none());
-            assert_eq!(body["max_tokens"], 256);
+    fn native_anthropic_legacy_models_keep_sampling_and_proxies_are_unchanged() {
+        for stream in [false, true] {
+            for model in [
+                "claude-3-7-sonnet-20250219",
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-4-6",
+                "anthropic/claude-opus-4-6",
+                "claude-opus-4",
+                "claude-opus-4-20250514",
+                "claude-sonnet-4-20250514",
+            ] {
+                let body = build_chat_body(
+                    "anthropic",
+                    "https://api.anthropic.com/v1",
+                    model,
+                    messages(),
+                    256,
+                    0.3,
+                    stream,
+                );
+                assert_eq!(body["temperature"], 0.3, "model={model}");
+            }
+            for (provider, url) in [
+                ("claude", "https://proxy.example/v1"),
+                ("openrouter", "https://openrouter.ai/api/v1"),
+                ("custom", "https://api.anthropic.com/v1"),
+            ] {
+                let body = build_chat_body(
+                    provider,
+                    url,
+                    "anthropic/claude-haiku-5-5",
+                    messages(),
+                    256,
+                    0.3,
+                    stream,
+                );
+                assert_eq!(body["temperature"], 0.3);
+                assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            }
         }
     }
 

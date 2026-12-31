@@ -170,23 +170,9 @@ const VOLUME_POLL_INTERVAL_MS: u64 = 50;
 /// Timeout for STT finalization after recording stops.
 const STT_FINALIZE_TIMEOUT_SECS: u64 = 120;
 
-fn generate_cloud_operation_id() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
-    let mixed = now ^ (counter << 64);
-
-    format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        (mixed >> 96) as u32,
-        (mixed >> 80) as u16,
-        (mixed >> 64) as u16,
-        (mixed >> 48) as u16,
-        mixed & 0x0000_ffff_ffff_ffff_ffffu128
-    )
+/// Desktop diagnostics and the cloud API use the same canonical UUID per operation.
+pub(crate) fn generate_cloud_operation_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -350,6 +336,15 @@ fn streaming_insert_user_error(details: Option<String>) -> crate::error::UserErr
         details,
         retry_count: 0,
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn use_x11_dictation_probe(
+    session: &str,
+    mode: Option<crate::voice_intent::VoiceMode>,
+    edit_selection: bool,
+) -> bool {
+    session == "x11" && mode == Some(crate::voice_intent::VoiceMode::Dictate) && !edit_selection
 }
 
 fn selected_text_has_content(selected_text: Option<&str>) -> bool {
@@ -700,9 +695,19 @@ async fn run_streaming_insert_worker(
                 if insert_result.status == output::InsertStatus::Inserted
                     && insert_result.chars_inserted == chunk.chars().count() =>
             {
+                if report.inserted_text.is_empty() {
+                    if let Some(attempt) = operation.experience() {
+                        attempt.first_output();
+                    }
+                }
                 report.inserted_text.push_str(&chunk);
             }
             Ok(insert_result) if insert_result.chars_inserted > 0 => {
+                if report.inserted_text.is_empty() {
+                    if let Some(attempt) = operation.experience() {
+                        attempt.first_output();
+                    }
+                }
                 let partial_text: String =
                     chunk.chars().take(insert_result.chars_inserted).collect();
                 report.inserted_text.push_str(&partial_text);
@@ -998,7 +1003,8 @@ fn empty_recognition_outcome(heard_audio: bool) -> SttWaitOutcome {
 /// interrupted. Superseded or system-aborted takes (`keeps_failed_take == false`) are not kept.
 /// Saved recordings can only be re-recognized by providers that accept a whole file.
 fn supports_archived_audio_recognition(provider: &str) -> bool {
-    provider == stt::config::APPLE_SPEECH_PROVIDER
+    provider == "cloud"
+        || provider == stt::config::APPLE_SPEECH_PROVIDER
         || provider == stt::config::CUSTOM_WHISPER_PROVIDER
         || stt::config::get_whisper_config(provider).is_some()
 }
@@ -1060,6 +1066,7 @@ struct DismissedTake {
 struct TakeRecoveryContext {
     duration_ms: Option<i64>,
     session_id: Option<u64>,
+    experience: Option<crate::experience::ExperienceAttempt>,
 }
 
 fn take_archived_wav(archive: Option<RecordingArchive>) -> Option<Vec<u8>> {
@@ -1504,11 +1511,17 @@ impl PipelineHandle {
     }
 
     fn finish_operation(&self, operation: &VoiceOperationToken) {
+        if let Some(attempt) = operation.experience() {
+            attempt.finish(None, None);
+        }
         if self.operations.finish(operation, || {
             self.clear_learning_owner();
             self.publish_state(PipelineState::Idle);
         }) {
             self.refresh_tray_state();
+            if let Some(attempt) = operation.experience() {
+                attempt.notify_success();
+            }
         }
     }
 
@@ -1676,6 +1689,8 @@ impl PipelineHandle {
         &self,
         id: i64,
         config: &storage::AppConfig,
+        mode: &'static str,
+        polish_after: bool,
     ) -> Result<(
         VoiceOperationToken,
         Option<Result<Option<String>, crate::error::AppError>>,
@@ -1705,18 +1720,50 @@ impl PipelineHandle {
         };
         let mut provider =
             stt::create_provider(provider_name, custom, Some(self.shared_client.clone()))?;
+        let cloud_session = self.app_handle.state::<SessionTokenStore>().snapshot();
+        let operation_id = generate_cloud_operation_id();
         let stt_config = SttConfig {
-            api_key: if provider_name == stt::config::APPLE_SPEECH_PROVIDER {
+            api_key: if provider_name == "cloud" {
+                cloud_session
+                    .token
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("Cloud sign-in required"))?
+            } else if provider_name == stt::config::APPLE_SPEECH_PROVIDER {
                 String::new()
             } else {
                 resolve_stt_config_secret(config, &SystemCredentialVault)?
             },
             language: (config.stt_language != "multi").then(|| config.stt_language.clone()),
+            operation_id: Some(operation_id.clone()),
+            managed_audio: stt::capabilities::managed_audio_encoding_config(
+                config,
+                chrono::Utc::now().timestamp(),
+            ),
             ..SttConfig::default()
         };
         let operation = self
             .begin_operation(PipelineState::Transcribing)
             .ok_or_else(|| anyhow::anyhow!("Pipeline is busy"))?;
+        let mut diagnostic_config = config.clone();
+        if !polish_after {
+            diagnostic_config.polish_enabled = false;
+        }
+        operation.set_experience(crate::experience::ExperienceAttempt::begin(
+            &self.app_handle,
+            &diagnostic_config,
+            operation_id,
+            "history_retry",
+            mode,
+            Some(id),
+        ));
+        if let Some(attempt) = operation.experience() {
+            attempt.capture(
+                "success",
+                Some((pcm.len() as u64 * 1000) / 32000),
+                None,
+                None,
+            );
+        }
         *self
             .history_retry_operation
             .lock()
@@ -1728,7 +1775,38 @@ impl PipelineHandle {
                 provider.disconnect().await
             })
             .await;
+        let owner_changed = provider_name == "cloud"
+            && self
+                .app_handle
+                .state::<SessionTokenStore>()
+                .snapshot()
+                .session_epoch
+                != cloud_session.session_epoch;
+        if owner_changed {
+            self.finish_operation(&operation);
+            anyhow::bail!("Cloud session changed during retry");
+        }
         let recognition = recognition.filter(|_| !operation.is_cancelled());
+        if let Some(attempt) = operation.experience() {
+            match &recognition {
+                Some(Ok(Some(text))) if !text.trim().is_empty() => {
+                    attempt.stt("success_nonempty", attempt.stop_elapsed(), None)
+                }
+                Some(Ok(_)) => {
+                    attempt.stt("empty", attempt.stop_elapsed(), Some("stt_empty_result"));
+                    attempt.finish(Some("failed"), Some("stt"));
+                }
+                Some(Err(error)) => {
+                    attempt.stt(
+                        "failed",
+                        attempt.stop_elapsed(),
+                        Some(&error.to_user_error().code),
+                    );
+                    attempt.finish(Some("failed"), Some("stt"));
+                }
+                None => attempt.finish(Some("cancelled"), Some("stt")),
+            }
+        }
         Ok((operation, recognition))
     }
 
@@ -1743,7 +1821,9 @@ impl PipelineHandle {
             .state::<storage::ConfigManager>()
             .load()
             .await?;
-        let (operation, recognition) = self.recognize_history_audio(id, &config).await?;
+        let (operation, recognition) = self
+            .recognize_history_audio(id, &config, "dictate", false)
+            .await?;
         let _idle_on_drop = self.idle_when_dropped(&operation);
         let result = match recognition {
             Some(Ok(Some(text))) if !text.trim().is_empty() => {
@@ -1758,6 +1838,24 @@ impl PipelineHandle {
             Some(Err(error)) => Err(anyhow::anyhow!(error)),
             None => return Err(anyhow::anyhow!("History retry cancelled")),
         };
+        if let Some(attempt) = operation.experience() {
+            attempt.polish("skipped_disabled", None, None);
+            if result.is_ok() {
+                attempt.record_output(
+                    "copy_only",
+                    Some(output::InsertionStrategy::ClipboardCopyOnly),
+                    None,
+                    None,
+                );
+            } else {
+                attempt.record_output(
+                    "failed",
+                    Some(output::InsertionStrategy::ClipboardCopyOnly),
+                    Some("output_failed"),
+                    None,
+                );
+            }
+        }
         if let Ok(text) = &result {
             match self
                 .app_handle
@@ -1823,7 +1921,18 @@ impl PipelineHandle {
         let app_ctx = self
             .context_detector
             .snapshot_for_recording_enabled(config.context_adaptation_enabled);
-        let (operation, recognition) = self.recognize_history_audio(id, &config).await?;
+        let (operation, recognition) = self
+            .recognize_history_audio(
+                id,
+                &config,
+                if voice_mode == crate::voice_intent::VoiceMode::Translate {
+                    "translate"
+                } else {
+                    "dictate"
+                },
+                true,
+            )
+            .await?;
         let _idle_on_drop = self.idle_when_dropped(&operation);
         self.history_retry_operation
             .lock()
@@ -1873,7 +1982,10 @@ impl PipelineHandle {
                 selected_text: None,
                 session_token,
                 session_epoch,
-                operation_id: Some(generate_cloud_operation_id()),
+                operation_id: operation
+                    .experience()
+                    .map(|attempt| attempt.id().to_owned())
+                    .or_else(|| Some(generate_cloud_operation_id())),
                 voice_intent,
                 popup_fallback_enabled: true,
             })
@@ -2117,14 +2229,29 @@ impl PipelineHandle {
         }
     }
 
-    /// Capture selected text from the foreground app by simulating Ctrl+C / Cmd+C.
+    /// Capture selection context from the foreground app after releasing the hotkey.
     /// Must be called when no hotkey modifier keys are physically held down.
     /// Called from async context via block_in_place, so std::thread::sleep is acceptable.
     fn capture_selected_text(
         &self,
         operation: &VoiceOperationToken,
     ) -> Result<crate::selection::SelectionReceipt, crate::selection::SelectionError> {
-        crate::selection::capture_selected_text_receipt(&|| !operation.is_cancelled())
+        let is_active = || !operation.is_cancelled();
+        #[cfg(target_os = "linux")]
+        {
+            let mode = *self
+                .preloaded_voice_mode
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let editing = *self
+                .preloaded_edit_selection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if use_x11_dictation_probe(&crate::platform::current_session_type(), mode, editing) {
+                return crate::selection::capture_x11_dictation_selection(&is_active);
+            }
+        }
+        crate::selection::capture_selected_text_receipt(&is_active)
     }
 
     pub async fn start(&self) -> Result<()> {
@@ -2181,6 +2308,19 @@ impl PipelineHandle {
             self.refresh_tray_state();
             return Ok(());
         }
+        let cloud_operation_id = generate_cloud_operation_id();
+        operation.set_experience(crate::experience::ExperienceAttempt::begin(
+            &self.app_handle,
+            &config_data,
+            cloud_operation_id.clone(),
+            "real_dictation",
+            if options.force_translate {
+                "translate"
+            } else {
+                "dictate"
+            },
+            None,
+        ));
         #[cfg(target_os = "macos")]
         {
             use crate::audio::macos_microphone::{self, Permission};
@@ -2209,6 +2349,10 @@ impl PipelineHandle {
                         details: None,
                         retry_count: 0,
                     };
+                    if let Some(attempt) = operation.experience() {
+                        attempt.capture("failed", None, None, Some(&error.code));
+                        attempt.finish(Some("failed"), Some("capture"));
+                    }
                     let _ = self.app_handle.emit("pipeline:error", error);
                 }
                 self.finish_operation(&operation);
@@ -2294,6 +2438,10 @@ impl PipelineHandle {
             match resolve_stt_config_secret(&config_data, &SystemCredentialVault) {
                 Ok(secret) => secret,
                 Err(error) => {
+                    if let Some(attempt) = operation.experience() {
+                        attempt.stt("failed", None, Some("configuration_failed"));
+                        attempt.finish(Some("failed"), Some("stt"));
+                    }
                     tracing::warn!("Failed to read STT credential: {error}");
                     let _ = self.app_handle.emit(
                         "pipeline:error",
@@ -2332,6 +2480,10 @@ impl PipelineHandle {
         if stt::config::stt_provider_requires_api_key(&config_data.stt_provider)
             && stt_api_key.is_empty()
         {
+            if let Some(attempt) = operation.experience() {
+                attempt.stt("failed", None, Some("configuration_failed"));
+                attempt.finish(Some("failed"), Some("stt"));
+            }
             let _ = self.app_handle.emit(
                 "pipeline:error",
                 "STT API key is not configured. Please set it in Models -> Speech Recognition.",
@@ -2364,6 +2516,10 @@ impl PipelineHandle {
                 ) {
                     Ok(cfg) => Some(cfg),
                     Err(e) => {
+                        if let Some(attempt) = operation.experience() {
+                            attempt.stt("failed", None, Some("configuration_failed"));
+                            attempt.finish(Some("failed"), Some("stt"));
+                        }
                         let _ = self.app_handle.emit("pipeline:error", e);
                         *self
                             .preloaded_config
@@ -2390,7 +2546,6 @@ impl PipelineHandle {
             };
 
         // Prepare STT configuration before starting the shared audio/STT readiness phase.
-        let cloud_operation_id = generate_cloud_operation_id();
         *self
             .cloud_operation_id
             .lock()
@@ -2464,6 +2619,10 @@ impl PipelineHandle {
         let (mut handle, mut audio_rx) = match AudioCaptureHandle::start(config) {
             Ok(result) => result,
             Err(e) => {
+                if let Some(attempt) = operation.experience() {
+                    attempt.capture("failed", None, None, Some("audio_failed"));
+                    attempt.finish(Some("failed"), Some("capture"));
+                }
                 tracing::error!("Audio capture failed: {}", e);
                 let _ = self
                     .app_handle
@@ -2504,6 +2663,22 @@ impl PipelineHandle {
         let capture_ready_at = match startup_result {
             Ok(capture_ready_at) => capture_ready_at,
             Err(error) => {
+                if let Some(attempt) = operation.experience() {
+                    match &error {
+                        crate::audio::RecordingStartupError::Audio(_) => {
+                            attempt.capture("failed", None, None, Some("audio_failed"));
+                            attempt.finish(Some("failed"), Some("capture"));
+                        }
+                        crate::audio::RecordingStartupError::Stt(error) => {
+                            attempt.stt("failed", None, Some(&error.to_user_error().code));
+                            attempt.finish(Some("failed"), Some("stt"));
+                        }
+                        crate::audio::RecordingStartupError::Timeout => {
+                            attempt.capture("failed", None, None, Some("audio_failed"));
+                            attempt.finish(Some("failed"), Some("capture"));
+                        }
+                    }
+                }
                 let message = match error {
                     crate::audio::RecordingStartupError::Audio(error) => {
                         format!("Audio capture failed: {error}")
@@ -3254,6 +3429,14 @@ impl PipelineHandle {
             }
             *handle = None;
         }
+        if let Some(attempt) = operation.experience() {
+            attempt.capture(
+                if capture_failed { "failed" } else { "success" },
+                failed_recording_duration_ms.map(|ms| ms.max(0) as u64),
+                Some(heard_audio),
+                capture_failed.then_some("audio_failed"),
+            );
+        }
         let selection_result = if config_data.selected_text_enabled && !capture_failed {
             tokio::time::sleep(std::time::Duration::from_millis(
                 SELECTED_TEXT_CAPTURE_DELAY_MS,
@@ -3424,6 +3607,7 @@ impl PipelineHandle {
                         TakeRecoveryContext {
                             duration_ms: failed_recording_duration_ms,
                             session_id: stt_control.as_ref().map(|control| control.id),
+                            experience: operation.experience(),
                         },
                         &config,
                         voice_mode,
@@ -3530,6 +3714,29 @@ impl PipelineHandle {
             })
             .await
         };
+        if let Some(attempt) = operation.experience() {
+            if !operation.is_cancelled() {
+                match polish_outcome.history_output_status.as_deref() {
+                    Some("clipboard_fallback") => attempt.record_output(
+                        "copiedFallback",
+                        None,
+                        Some("output_fallback_clipboard"),
+                        None,
+                    ),
+                    Some("partial") => attempt.record_output(
+                        "partiallyInserted",
+                        None,
+                        Some("output_failed"),
+                        None,
+                    ),
+                    Some("failed" | "fallback") => {
+                        attempt.record_output("failed", None, Some("output_failed"), None)
+                    }
+                    _ => {}
+                }
+                attempt.finish(None, None);
+            }
+        }
         if config.auto_learn_dictionary
             && !operation.is_cancelled()
             && outcome_inserted_into_field(&polish_outcome)
@@ -3625,6 +3832,7 @@ impl PipelineHandle {
         heard_audio: bool,
         timeout: std::time::Duration,
     ) -> Result<SttWaitOutcome> {
+        let wait_started = std::time::Instant::now();
         if let Some(control) = &stt_control {
             if let Err(error) =
                 crate::stt_finalize::wait_for_completion(&control.done, timeout).await
@@ -3638,6 +3846,14 @@ impl PipelineHandle {
                     let _ = self
                         .app_handle
                         .emit("pipeline:error", error.to_user_error());
+                    if let Some(attempt) = operation.experience() {
+                        attempt.stt(
+                            "failed",
+                            Some(wait_started.elapsed().as_millis() as u64),
+                            Some(&error.to_user_error().code),
+                        );
+                        attempt.finish(Some("failed"), Some("stt"));
+                    }
                     self.finish_operation(operation);
                 }
                 return Ok(SttWaitOutcome::Interrupted);
@@ -3652,7 +3868,15 @@ impl PipelineHandle {
                 tracing::info!("Ignoring stale or aborted STT task");
                 return Ok(SttWaitOutcome::Interrupted);
             }
-            if take_matching_stt_error(&self.stt_error, control.id).is_some() {
+            if let Some(error) = take_matching_stt_error(&self.stt_error, control.id) {
+                if let Some(attempt) = operation.experience() {
+                    attempt.stt(
+                        "failed",
+                        Some(wait_started.elapsed().as_millis() as u64),
+                        Some(&error.code),
+                    );
+                    attempt.finish(Some("failed"), Some("stt"));
+                }
                 self.finish_operation(operation);
                 return Ok(SttWaitOutcome::Interrupted);
             }
@@ -3674,6 +3898,18 @@ impl PipelineHandle {
 
         if raw_text.is_empty() {
             let outcome = empty_recognition_outcome(heard_audio);
+            if let Some(attempt) = operation.experience() {
+                attempt.stt(
+                    "empty",
+                    Some(wait_started.elapsed().as_millis() as u64),
+                    Some(if heard_audio {
+                        "stt_empty_result"
+                    } else {
+                        "stt_no_speech_detected"
+                    }),
+                );
+                attempt.finish(Some("failed"), Some("stt"));
+            }
             if outcome == SttWaitOutcome::RecognitionEmpty {
                 let _ = self.app_handle.emit(
                     "pipeline:error",
@@ -3694,6 +3930,13 @@ impl PipelineHandle {
             return Ok(SttWaitOutcome::NoSpeech);
         }
 
+        if let Some(attempt) = operation.experience() {
+            attempt.stt(
+                "success_nonempty",
+                Some(wait_started.elapsed().as_millis() as u64),
+                None,
+            );
+        }
         Ok(SttWaitOutcome::Text(raw_text))
     }
 
@@ -3761,6 +4004,13 @@ impl PipelineHandle {
 
         // Check if polish is enabled and API key / token is available
         if !can_use_polish_provider(config, credential_read_failed, &llm_api_key) {
+            if let Some(attempt) = operation.experience() {
+                if config.polish_enabled {
+                    attempt.polish("failed", None, Some("configuration_failed"));
+                } else {
+                    attempt.polish("skipped_disabled", None, None);
+                }
+            }
             if selected_text_command_requires_llm(selected_text.as_deref())
                 || voice_intent_requires_generated_output(
                     voice_intent.kind,
@@ -3956,6 +4206,37 @@ impl PipelineHandle {
         }
         let polish_result = provider.polish(&llm_config, &req, Some(&on_chunk)).await;
         drop(on_chunk);
+        if let Some(attempt) = operation.experience() {
+            let duration = Some(llm_start.elapsed().as_millis() as u64);
+            match &polish_result {
+                Ok(response) if !response.polished_text.trim().is_empty() => {
+                    attempt.polish("success_nonempty", duration, None)
+                }
+                Ok(_) => attempt.polish("empty", duration, Some("llm_empty_result")),
+                Err(error) => {
+                    let code = match error {
+                        crate::error::AppError::LlmQuota(_) => "llm_quota_exceeded",
+                        crate::error::AppError::Timeout(_) => "llm_timeout",
+                        crate::error::AppError::CloudSessionInvalid => "cloud_session_invalid",
+                        crate::error::AppError::Config(message)
+                            if message == "Cloud LLM response is empty" =>
+                        {
+                            "llm_empty_result"
+                        }
+                        _ => "llm_failed",
+                    };
+                    attempt.polish(
+                        if code == "llm_empty_result" {
+                            "empty"
+                        } else {
+                            "failed"
+                        },
+                        duration,
+                        Some(code),
+                    );
+                }
+            }
+        }
         if !ask_draft_cloud_session_is_current(
             ask_cloud_owner.as_ref(),
             &self.app_handle.state::<SessionTokenStore>().snapshot(),
@@ -3991,6 +4272,7 @@ impl PipelineHandle {
                         ) {
                             StreamingRecoveryAction::AlreadyComplete => {
                                 self.emit_streaming_insert_result(
+                                    operation,
                                     report,
                                     &app_ctx.profile.app_label,
                                 );
@@ -4032,6 +4314,7 @@ impl PipelineHandle {
                                             recovered_report.attempted_chunks =
                                                 recovered_report.attempted_chunks.saturating_add(1);
                                             self.emit_streaming_insert_result(
+                                    operation,
                                                 &recovered_report,
                                                 &app_ctx.profile.app_label,
                                             );
@@ -4046,6 +4329,7 @@ impl PipelineHandle {
                                             streaming_history_status =
                                                 Some(("clipboard_fallback", reason.clone()));
                                             self.emit_streaming_insert_result(
+                                    operation,
                                                 &recovered_report,
                                                 &app_ctx.profile.app_label,
                                             );
@@ -4063,6 +4347,7 @@ impl PipelineHandle {
                                             streaming_history_status =
                                                 Some(("clipboard_fallback", error.clone()));
                                             self.emit_streaming_insert_result(
+                                    operation,
                                                 &recovered_report,
                                                 &app_ctx.profile.app_label,
                                             );
@@ -4077,6 +4362,7 @@ impl PipelineHandle {
                                     }
                                 } else {
                                     self.emit_streaming_insert_result(
+                                        operation,
                                         &recovered_report,
                                         &app_ctx.profile.app_label,
                                     );
@@ -4089,6 +4375,7 @@ impl PipelineHandle {
                                 streaming_history_status =
                                     Some(("clipboard_fallback", reason.clone()));
                                 self.emit_streaming_insert_result(
+                                    operation,
                                     &partial_report,
                                     &app_ctx.profile.app_label,
                                 );
@@ -4106,6 +4393,7 @@ impl PipelineHandle {
                                 partial_report.error_message = Some(reason.clone());
                                 streaming_history_status = Some(("partial", reason.clone()));
                                 self.emit_streaming_insert_result(
+                                    operation,
                                     &partial_report,
                                     &app_ctx.profile.app_label,
                                 );
@@ -4258,6 +4546,7 @@ impl PipelineHandle {
                         partial_report.failed = true;
                         partial_report.error_message = Some(polish_history_error(&e));
                         self.emit_streaming_insert_result(
+                            operation,
                             &partial_report,
                             &app_ctx.profile.app_label,
                         );
@@ -4468,6 +4757,7 @@ impl PipelineHandle {
             TakeRecoveryContext {
                 duration_ms,
                 session_id,
+                experience: None,
             },
             config,
             voice_mode,
@@ -4498,6 +4788,9 @@ impl PipelineHandle {
                 output,
             )
             .await;
+        if let (Some(attempt), Some(history_id)) = (recovery.experience, id) {
+            attempt.remember_history(history_id);
+        }
         if let (Some(event), Some(history_id)) = (event, id) {
             let _ = self.app_handle.emit(
                 event,
@@ -4590,7 +4883,12 @@ impl PipelineHandle {
         }
     }
 
-    fn emit_streaming_insert_result(&self, report: &StreamingInsertReport, app_name: &str) {
+    fn emit_streaming_insert_result(
+        &self,
+        operation: &VoiceOperationToken,
+        report: &StreamingInsertReport,
+        app_name: &str,
+    ) {
         let chars_inserted = report.chars_inserted();
         let mut insert_result = if report.failed {
             output::InsertResult::partially_inserted(report.strategy, chars_inserted)
@@ -4605,6 +4903,9 @@ impl PipelineHandle {
             insert_result = insert_result.with_warning(user_error);
         }
 
+        if let Some(attempt) = operation.experience() {
+            attempt.output(&insert_result, None);
+        }
         tracing::info!(
             "Streaming insert completed with failed={}, chunks={}, chars_inserted={}",
             report.failed,
@@ -4691,6 +4992,7 @@ impl PipelineHandle {
         target_guard: &TargetAppGuard,
         config: &storage::AppConfig,
     ) -> Result<output::InsertResult> {
+        let output_started = std::time::Instant::now();
         if !self.set_operation_state(operation, PipelineState::Outputting) {
             anyhow::bail!("Voice operation was cancelled before output");
         }
@@ -4810,7 +5112,17 @@ impl PipelineHandle {
         };
         let mut output_outcome = match output_result {
             Ok(outcome) => outcome,
-            Err(e) => anyhow::bail!("{}", e),
+            Err(e) => {
+                if let Some(attempt) = operation.experience() {
+                    attempt.record_output(
+                        "failed",
+                        Some(effective_strategy),
+                        Some("output_failed"),
+                        Some(output_started.elapsed().as_millis() as u64),
+                    );
+                }
+                anyhow::bail!("{}", e)
+            }
         };
 
         if let Some(user_error) = target_warning.or(accessibility_warning) {
@@ -4825,6 +5137,12 @@ impl PipelineHandle {
             output_outcome.insert_result.chars_inserted
         );
         let insert_result = output_outcome.insert_result.clone();
+        if let Some(attempt) = operation.experience() {
+            attempt.output(
+                &insert_result,
+                Some(output_started.elapsed().as_millis() as u64),
+            );
+        }
         let _ = self
             .app_handle
             .emit("pipeline:insert_result", &insert_result);
@@ -5264,6 +5582,22 @@ mod tests {
                 < stop.find("self.capture_selected_text(&operation)").unwrap()
         );
         assert!(stop.find("h.stop();").unwrap() < stop.find("let selection_result").unwrap());
+    }
+
+    #[test]
+    fn only_plain_x11_dictation_can_skip_an_empty_selection() {
+        use crate::voice_intent::VoiceMode::{Ask, Dictate, Translate};
+        assert!(use_x11_dictation_probe("x11", Some(Dictate), false));
+        for (session, mode, editing) in [
+            ("x11", Some(Dictate), true),
+            ("x11", Some(Translate), false),
+            ("x11", Some(Ask), false),
+            ("x11", None, false),
+            ("wayland", Some(Dictate), false),
+            ("unknown", Some(Dictate), false),
+        ] {
+            assert!(!use_x11_dictation_probe(session, mode, editing));
+        }
     }
 
     #[test]
@@ -5878,6 +6212,18 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64};
 
     #[test]
+    fn cloud_operation_ids_are_distinct_canonical_v4_uuids() {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let id = generate_cloud_operation_id();
+            let parsed = uuid::Uuid::parse_str(&id).expect("valid operation UUID");
+            assert_eq!(id, parsed.hyphenated().to_string());
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert!(ids.insert(id), "a new operation must have its own ID");
+        }
+    }
+
+    #[test]
     fn preparing_state_serializes_for_frontend() {
         assert_eq!(
             serde_json::to_value(PipelineState::Preparing).unwrap(),
@@ -6115,16 +6461,11 @@ mod tests {
             "custom-whisper",
             "openai-whisper",
             "groq-whisper",
+            "cloud",
         ] {
             assert!(supports_archived_audio_recognition(provider), "{provider}");
         }
-        for provider in [
-            "cloud",
-            "deepgram",
-            "assemblyai",
-            "volcengine-doubao",
-            "unknown",
-        ] {
+        for provider in ["deepgram", "assemblyai", "volcengine-doubao", "unknown"] {
             assert!(!supports_archived_audio_recognition(provider), "{provider}");
         }
         assert_eq!(

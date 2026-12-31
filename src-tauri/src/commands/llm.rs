@@ -1,4 +1,5 @@
 use crate::credentials::{resolve_config_secret, SystemCredentialVault};
+use crate::pipeline::generate_cloud_operation_id;
 use crate::SessionTokenStore;
 use crate::{api_base_url, with_desktop_client_version};
 
@@ -21,22 +22,6 @@ pub fn get_llm_model_capability(
         &base_url,
         &model,
         crate::llm::prompt::CONTEXT_PROMPT_VERSION,
-    )
-}
-
-fn synthetic_operation_id() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-
-    format!(
-        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        (now >> 96) as u32,
-        (now >> 80) as u16,
-        (now >> 64) as u16,
-        (now >> 48) as u16,
-        now & 0x0000_ffff_ffff_ffff_ffffu128
     )
 }
 
@@ -149,9 +134,7 @@ pub async fn test_llm_connection<R: tauri::Runtime>(
     Ok(true)
 }
 
-pub(crate) async fn validate_model_probe_response(
-    response: reqwest::Response,
-) -> Result<(), String> {
+async fn validate_model_probe_response(response: reqwest::Response) -> Result<(), String> {
     let bytes = crate::cloud_request::read_response_with_limit(response, 65536)
         .await
         .map_err(|error| error.to_string())?;
@@ -171,19 +154,11 @@ pub(crate) async fn validate_model_probe_response(
                     .as_array()
                     .is_some_and(|calls| !calls.is_empty())
         });
-    let anthropic_text = body["content"].as_array().is_some_and(|content| {
+    let anthropic = body["content"].as_array().is_some_and(|content| {
         content
             .iter()
             .any(|block| block["type"] == "text" && block["text"].is_string())
     });
-    // A 1-token probe to Claude models from Opus 4.7 on (and any model that
-    // thinks first) ends at max_tokens with no text block. A well-formed
-    // assistant message still proves the key, model and endpoint work.
-    let anthropic_probe_cut_short = body["type"] == "message"
-        && body["role"] == "assistant"
-        && body["stop_reason"] == "max_tokens"
-        && body["content"].is_array();
-    let anthropic = anthropic_text || anthropic_probe_cut_short;
     if !compatible && !anthropic {
         return Err("Invalid model probe response".to_string());
     }
@@ -237,9 +212,7 @@ pub async fn fetch_llm_models<R: tauri::Runtime>(
     models_from_response(resp).await
 }
 
-pub(crate) async fn models_from_response(
-    response: reqwest::Response,
-) -> Result<Vec<String>, String> {
+async fn models_from_response(response: reqwest::Response) -> Result<Vec<String>, String> {
     let bytes = crate::cloud_request::read_response_with_limit(response, 8 * 1024 * 1024)
         .await
         .map_err(|error| error.to_string())?;
@@ -385,37 +358,6 @@ mod tests {
         ] {
             let response = benchmark_error_response("", body).await;
             validate_model_probe_response(response).await.unwrap();
-        }
-    }
-
-    /// Real 1-token probe replies from Claude Opus 4.7 and later (captured from
-    /// the live API): the token budget runs out before any text block.
-    #[tokio::test]
-    async fn model_probe_accepts_claude_replies_cut_short_before_text() {
-        for body in [
-            r#"{"id":"msg_synthetic","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":"max_tokens","usage":{"input_tokens":8,"output_tokens":1}}"#,
-            r#"{"id":"msg_synthetic","type":"message","role":"assistant","model":"claude-fable-5-2","content":[{"type":"thinking","thinking":"","signature":"sig"}],"stop_reason":"max_tokens"}"#,
-        ] {
-            let response = benchmark_error_response("", body).await;
-            validate_model_probe_response(response).await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn model_probe_still_rejects_replies_that_are_not_claude_messages() {
-        for body in [
-            r#"{"type":"message","role":"assistant","content":[],"stop_reason":"end_turn"}"#,
-            r#"{"type":"message","role":"user","content":[],"stop_reason":"max_tokens"}"#,
-            r#"{"type":"message","role":"assistant","stop_reason":"max_tokens"}"#,
-            r#"{"role":"assistant","content":[],"stop_reason":"max_tokens"}"#,
-            r#"{"type":"error","error":{"type":"invalid_request_error","message":"synthetic"}}"#,
-            r#"{}"#,
-        ] {
-            let response = benchmark_error_response("", body).await;
-            assert!(
-                validate_model_probe_response(response).await.is_err(),
-                "accepted {body}"
-            );
         }
     }
 
@@ -1013,7 +955,7 @@ pub async fn bench_llm_connection<R: tauri::Runtime>(
             return Err("Not signed in".to_string());
         }
         let api_base = api_base_url();
-        let operation_id = synthetic_operation_id();
+        let operation_id = generate_cloud_operation_id();
         let body = serde_json::json!({
             "messages": [{"role": "user", "content": "hi"}],
             "stream": false,

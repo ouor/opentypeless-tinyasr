@@ -18,8 +18,8 @@ export const APP_NAME = 'OpenTypeless'
 export const APP_VERSION = import.meta.env.VITE_APP_VERSION ?? `v${packageVersion}`
 export const CLIENT_VERSION_HEADER = 'X-OpenTypeless-Version'
 export const APP_VERSION_HEADER_VALUE = APP_VERSION.replace(/^v/i, '')
-export const APP_REPO_URL = 'https://github.com/ouor/opentypeless'
-export const APP_LICENSE_URL = 'https://github.com/ouor/opentypeless/blob/main/LICENSE'
+export const APP_REPO_URL = 'https://github.com/tover0314-w/opentypeless'
+export const APP_LICENSE_URL = 'https://github.com/tover0314-w/opentypeless/blob/main/LICENSE'
 // Cloud API base URL — defaults to www.opentypeless.com but can be overridden via VITE_API_BASE_URL env var.
 // All core features (BYOK mode) work without any cloud connection.
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'https://www.opentypeless.com'
@@ -32,9 +32,9 @@ export const FREE_PLAN = {
 export type CheckoutProduct = 'pro_monthly' | 'lifetime_starter'
 
 const CLOUD_PLAN_BENEFITS = [
-  { labelKey: 'upgrade.benefits.cloudWords' },
+  { labelKey: 'upgrade.serviceBenefit' },
+  { labelKey: 'upgrade.benefits.backupRestore' },
   { labelKey: 'upgrade.benefits.noApiKey' },
-  { labelKey: 'upgrade.benefits.backupScenes' },
 ] as const
 
 type CloudPlanBenefit = (typeof CLOUD_PLAN_BENEFITS)[number]
@@ -177,7 +177,7 @@ export const LLM_DEFAULT_CONFIG: Record<string, { baseUrl: string; model: string
   },
   qwen: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-turbo' },
   groq: { baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
-  claude: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5' },
+  claude: { baseUrl: 'https://api.anthropic.com/v1', model: 'claude-sonnet-4-0' },
   ollama: { baseUrl: 'http://localhost:11434/v1', model: 'llama3.2' },
   openrouter: { baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
   cloud: { baseUrl: `${API_BASE_URL}/api/proxy`, model: 'default' },

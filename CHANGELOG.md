@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.104] - 2026-12-28
+
+### Fixed
+- On Linux X11, ordinary dictation skips the copy shortcut when no application owns the primary selection. This keeps automatic typing and pasting working with selected-text context enabled (#95). Ask, explicit selection editing and translation retain their selection checks.
+
+### Security
+- Update the Linux D-Bus client to zbus 5.19.1 for [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html). The encrypted credential store and existing account names are unchanged.
+
+## [1.1.102] - 2026-12-26
+
+### Fixed
+- Restore delivery of optional managed-cloud diagnostics after sign-in. Preserve pending events during session restoration and discard expired events or records from a different session.
+- Show speech recognition time and AI tokens separately for the one-time trial, Pro and Lifetime. Keep AppSumo on its word allowance and hide stale sidebar balances.
+
+## [1.1.101] - 2026-12-20
+
+### Added
+- Optional content-free diagnostics for managed-cloud first use, recognition, polishing, text insertion, and purchase flow.
+- A short, dismissible quality feedback prompt after the first successful real dictation and direct upgrade actions at cloud quota limits.
+- Check required macOS Accessibility permission before onboarding practice and recover the practice screen after permission is granted.
+
+### Changed
+- Redesign the upgrade dialog, highlight monthly Pro, and display the current cloud allowances and usage.
+
+### Fixed
+- Send the desktop client version when initiating and exchanging a login handoff.
+- Omit unsupported sampling parameters for newer native Anthropic models (#186).
+- Remove Linux runtime dependency on libxdo and declare TLS and ALSA RPM library providers (#187).
+- Update vulnerable Vite and semver dependencies.
+
 ## [1.1.100] - 2026-12-13
 
 ### Fixed
