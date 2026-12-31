@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { forkOverlay } from './vite.fork-overlay'
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST
@@ -13,7 +14,7 @@ export default defineConfig(async ({ mode }) => {
     throw new Error('VITE_API_BASE_URL must use HTTP or HTTPS')
   }
   return {
-    plugins: [react(), tailwindcss()],
+    plugins: [forkOverlay(), react(), tailwindcss()],
     clearScreen: false,
     build: {
       cssTarget: 'safari14',

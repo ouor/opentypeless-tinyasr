@@ -14,6 +14,7 @@ const SUPPORTED_PROVIDERS = new Set([
   'groq-whisper',
   'glm-asr',
   'siliconflow',
+  'tinyasr',
 ])
 
 export function HistoryRetryDialog({

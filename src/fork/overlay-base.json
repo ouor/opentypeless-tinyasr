@@ -1,0 +1,8 @@
+{
+  "components/ModelsPage/index.tsx": "dc9878c9da4e4e09",
+  "components/Onboarding/ModeSelectStep.tsx": "169d3724adc2d440",
+  "components/Onboarding/SttSetupStep.tsx": "5544eefc560d58b9",
+  "components/Settings/SttPane.tsx": "3484cc4de1cbd346",
+  "lib/backup-settings.ts": "b302c9133108a3f7",
+  "lib/constants.ts": "936578674e78d0c9"
+}
