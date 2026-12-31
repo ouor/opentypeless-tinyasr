@@ -17,6 +17,7 @@
 | `src/fork/overlay-base.json` | 대신한 원본 파일의 마지막 확인 상태 |
 | `src-tauri/tauri.windows.conf.json` | 언어 팩과 업데이트 주소. Tauri가 `tauri.conf.json`에 합친다 |
 | `scripts/release-local/` | 로컬 빌드와 릴리스 |
+| `.github/README.md`, `.github/README_ko.md` | 이 포크의 README. GitHub는 맨 위 `README.md`보다 이것을 먼저 보여 준다 |
 
 원본의 다른 음성 인식 코드는 소스에 남아 있지만 앱에서는 고를 수도, 실행할 수도 없다. 지우면 원본이 그 파일을 고칠 때마다 충돌한다.
 
@@ -33,7 +34,7 @@ git diff v1.1.104 --stat --diff-filter=M
 3. 충돌이 나면 원본 쪽을 고르고 포크의 짧은 줄을 다시 넣는다. `src-tauri/Cargo.lock`은 원본 것을 고른 뒤 `src-tauri`에서 `cargo metadata --format-version 1 > $null`로 채운다.
 4. `npx vitest run --config vitest.fork.config.ts`를 돌린다. "unchanged since its last review"가 실패하면 원본이 바꾼 내용을 `src/fork/overlay`에 반영할지 정하고, 나온 값을 `overlay-base.json`에 적는다.
 5. 원본 테스트도 모두 돌린다. 원본 테스트는 고치지 않은 원본 화면을 검사한다.
-6. 이 문서의 태그를 고친다.
+6. 이 문서와 `.github`의 두 README에 적힌 원본 버전을 고친다.
 
 원본에 새 음성 인식이나 언어 모델이 추가되어도 앱에는 나타나지 않는다.
 
