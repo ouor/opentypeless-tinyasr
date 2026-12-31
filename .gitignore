@@ -57,3 +57,9 @@ docs/superpowers/
 
 # Local isolated worktrees
 .worktrees/
+
+# Local release builds
+release-out/
+
+# Local private voice recordings (never commit)
+/datasets/
